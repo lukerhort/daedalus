@@ -6,10 +6,18 @@
 // "100 Hz" is simulated time (SimClock), stepped as fast as the desktop
 // CPU allows, not real wall-clock seconds.
 //
-// This file is the Task 1 "hello sim" smoke test: it proves flight logic
-// (lib/flight) plus the HAL boundary (lib/hal) compile and run correctly
-// with zero hardware and zero PlatformIO involved, using a completely
-// separate toolchain (this plain Makefile) from the Teensy build.
+// Two modes, selected by argv[1]:
+//   (no argument)     Task 1's original "hello sim" smoke test: 200
+//                     ticks, a fixed sea-level/1g/unarmed fixture, never
+//                     transitions out of PAD. Exists so Task 1's pytest
+//                     assertions keep working unchanged.
+//   <scenario.csv>    Runs a scripted sensor sequence for scenario tests
+//                     (Task 4/5's SITL suite) — see the format comment
+//                     above parseScenario() below. This is deliberately
+//                     the same "read per-tick values from a CSV" shape
+//                     sitl/README.md already earmarks for eventual
+//                     OpenRocket trajectory replay, just without any
+//                     OpenRocket-specific parsing yet (out of scope here).
 
 #include "../../lib/flight/flight.h"
 #include "sim_barometer.h"
@@ -20,36 +28,158 @@
 #include "sim_pyro.h"
 
 #include <cstdio>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
 
 namespace {
+
 constexpr uint32_t kLoopPeriodUs = 10000;  // 100 Hz, matching src/main.cpp
-constexpr uint32_t kSmokeTestTicks = 200;  // 2 simulated seconds
+constexpr uint32_t kSmokeTestTicks = 200;  // Task 1's original fixed-length run
+
+// One scripted breakpoint. `arm` is a step function (holds from one row
+// to the next — a switch has no in-between state); `accel_z_mps2` and
+// `pressure_pa` are linearly interpolated between consecutive rows, so a
+// scenario can specify just the key breakpoints of a flight profile
+// (liftoff, burnout, apogee, touchdown) and still get a smooth,
+// physically plausible trajectory rather than a staircase — which
+// matters here because the placeholder velocity estimate is a tick-to-
+// tick derivative of pressure-derived altitude, and a real derivative of
+// a staircase is a spike-then-nothing, not a usable climb/descent rate.
+struct ScenarioRow {
+    uint32_t tick;
+    bool     arm;
+    float    accel_z_mps2;
+    float    pressure_pa;
+};
+
+// Scenario CSV format:
+//   ticks=<total simulated ticks to run>
+//   tick,arm,accel_z_mps2,pressure_pa      <- header, ignored
+//   0,0,9.81,101325                        <- data rows, tick-ascending,
+//   50,1,9.81,101325                          first row must be tick 0
+//   150,1,35.0,101325
+//   ...
+// `accel_z_mps2` drives the body-frame Z axis of SimImu (X/Y left at 0 —
+// sufficient for the state machine's accel-magnitude threshold checks;
+// this is scenario-test scaffolding, not a 3-axis dynamics simulator).
+// `pressure_pa` drives SimBarometer directly (temperature_c held fixed).
+bool parseScenario(const std::string& path, std::vector<ScenarioRow>& rows_out,
+                    uint32_t& total_ticks_out) {
+    std::ifstream file(path);
+    if (!file.is_open()) {
+        std::fprintf(stderr, "SITL_ERROR could not open scenario file: %s\n", path.c_str());
+        return false;
+    }
+
+    std::string line;
+    if (!std::getline(file, line) || line.rfind("ticks=", 0) != 0) {
+        std::fprintf(stderr, "SITL_ERROR scenario file must start with 'ticks=<N>'\n");
+        return false;
+    }
+    total_ticks_out = static_cast<uint32_t>(std::stoul(line.substr(6)));
+
+    if (!std::getline(file, line)) {
+        std::fprintf(stderr, "SITL_ERROR scenario file missing header row\n");
+        return false;
+    }
+    // line is the "tick,arm,accel_z_mps2,pressure_pa" header — intentionally discarded.
+
+    while (std::getline(file, line)) {
+        if (line.empty()) continue;
+        std::istringstream ss(line);
+        std::string field;
+        ScenarioRow row{};
+
+        if (!std::getline(ss, field, ',')) continue;
+        row.tick = static_cast<uint32_t>(std::stoul(field));
+        if (!std::getline(ss, field, ',')) continue;
+        row.arm = (std::stoi(field) != 0);
+        if (!std::getline(ss, field, ',')) continue;
+        row.accel_z_mps2 = std::stof(field);
+        if (!std::getline(ss, field, ',')) continue;
+        row.pressure_pa = std::stof(field);
+
+        rows_out.push_back(row);
+    }
+    return true;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     using namespace daedalus;
+
+    std::vector<ScenarioRow> rows;
+    uint32_t total_ticks = kSmokeTestTicks;
+
+    if (argc > 1) {
+        if (!parseScenario(argv[1], rows, total_ticks)) {
+            return 1;
+        }
+    } else {
+        // Task 1's original fixed fixture: unarmed, sea-level, 1 g on the
+        // pad, for the whole run.
+        rows.push_back({0, false, 9.81f, 101325.0f});
+    }
 
     SimBarometer baro;
     SimImu imu;
     SimGps gps;
     SimClock clock;
     SimLogger logger;
-    SimPyro pyro;  // not yet wired into FlightController (Task 4); built
-                   // here to prove it links against IPyro correctly.
+    SimPyro pyro;
 
-    // Exercise the pyro interface once so a smoke-test reader can see it
-    // is live, without ever calling fire() (that's Task 4's job, driven
-    // by a real flight decision, not this proof-of-life loop).
     std::printf("SIM_PYRO_CONTINUITY channel=0 ok=%d\n", pyro.continuity(0) ? 1 : 0);
 
-    FlightController flight(baro, imu, gps, clock, logger);
+    FlightController flight(baro, imu, gps, clock, logger, pyro);
 
-    for (uint32_t tick = 0; tick < kSmokeTestTicks; ++tick) {
+    size_t seg = 0;  // rows[seg]..rows[seg+1] brackets the current tick
+
+    for (uint32_t tick = 0; tick < total_ticks; ++tick) {
+        while (seg + 1 < rows.size() && rows[seg + 1].tick <= tick) {
+            ++seg;
+        }
+
+        bool arm = rows[seg].arm;
+        float accel_z_mps2;
+        float pressure_pa;
+        if (seg + 1 < rows.size()) {
+            uint32_t t0 = rows[seg].tick;
+            uint32_t t1 = rows[seg + 1].tick;
+            float frac = (t1 > t0) ? static_cast<float>(tick - t0) / static_cast<float>(t1 - t0)
+                                    : 0.0f;
+            accel_z_mps2 = rows[seg].accel_z_mps2 +
+                           (rows[seg + 1].accel_z_mps2 - rows[seg].accel_z_mps2) * frac;
+            pressure_pa = rows[seg].pressure_pa +
+                          (rows[seg + 1].pressure_pa - rows[seg].pressure_pa) * frac;
+        } else {
+            // Past the last row: hold its values flat for the remainder of the run.
+            accel_z_mps2 = rows[seg].accel_z_mps2;
+            pressure_pa = rows[seg].pressure_pa;
+        }
+
         clock.advance_us(kLoopPeriodUs);
-        flight.step();
+
+        BaroSample baro_sample;
+        baro_sample.pressure_pa = pressure_pa;
+        baro_sample.temperature_c = 15.0f;  // fixed; not exercised by the state machine
+        baro_sample.t_us = clock.now_us();
+        baro_sample.valid = true;
+        baro.set_sample(baro_sample);
+
+        ImuSample imu_sample;
+        imu_sample.accel_mps2[2] = accel_z_mps2;
+        imu_sample.t_us = clock.now_us();
+        imu_sample.valid = true;
+        imu.set_sample(imu_sample);
+
+        flight.step(arm);
     }
 
-    std::printf("SITL_SMOKE_OK ticks=%u lines_logged=%u final_state=%s\n",
-                kSmokeTestTicks, logger.lines_written(), to_string(flight.state()));
+    std::printf("SITL_SMOKE_OK ticks=%u lines_logged=%u final_state=%s pyro_fires=%u\n",
+                total_ticks, logger.lines_written(), to_string(flight.state()),
+                pyro.fire_count());
     return 0;
 }
