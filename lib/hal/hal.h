@@ -52,6 +52,12 @@ struct GpsSample {
     uint32_t t_us     = 0;
 };
 
+struct BatterySample {
+    float    voltage_v = 0.0f;  // pack voltage at the sense point, Volts
+    uint32_t t_us      = 0;
+    bool     valid     = false; // false => sensor read failed; do not use
+};
+
 // ---- Hardware interfaces -----------------------------------------------
 // Every read() returns a sample with a `valid` flag instead of blocking
 // or throwing: the 100 Hz loop must never stall on a sick sensor, and
@@ -94,6 +100,18 @@ public:
     virtual ~IPyro() = default;
     virtual bool continuity(uint8_t channel) = 0;
     virtual void fire(uint8_t channel) = 0;  // no-op unless hardware-armed
+};
+
+// Phase 5/6 — declared now so fault-injection (simulated brownout) and
+// battery-sag bench testing have something to depend on in software
+// before any ADC (Analog-to-Digital Converter) circuit is chosen. No
+// concrete Teensy driver exists yet: which ADC channel, what voltage-
+// divider ratio, and what reference voltage are open hardware decisions,
+// not software ones — see OVERNIGHT_QUESTIONS.md.
+class IBatteryMonitor {
+public:
+    virtual ~IBatteryMonitor() = default;
+    virtual bool read(BatterySample& out) = 0;
 };
 
 }  // namespace daedalus
