@@ -1,13 +1,50 @@
-# Daedalus CI — placeholder until Phase 2.
-# Phase 2 turns this into: build SITL binary (g++), run pytest suite.
-# Keeping a trivially-green workflow from day one so the badge, branch
-# protection, and the habit of CI-on-every-push exist before the code does.
+# Daedalus CI — Phase 2: build the desktop SITL (Software-In-The-Loop)
+# binary via its own plain Makefile (g++, deliberately NOT PlatformIO —
+# see sitl/Makefile's header comment on why the two toolchains are kept
+# separate) and run the full pytest regression suite against it, on
+# every push and pull request. These are the exact same commands a
+# developer runs locally (sitl/README.md), not a parallel CI-only path.
+#
+# Deliberately NOT in scope here (see OVERNIGHT_QUESTIONS.md for the
+# optional follow-up note): building/flashing the real Teensy target —
+# there's no hardware in a GitHub Actions runner, and even a compile-only
+# PlatformIO check is a nice-to-have, not part of this workflow's job.
 name: ci
 on: [push, pull_request]
 jobs:
-  placeholder:
+  sitl:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - name: Repo sanity check
-        run: test -f platformio.ini && test -f lib/hal/hal.h
+
+      # ubuntu-latest images typically already have a C++ toolchain, but
+      # installing explicitly keeps this workflow self-documenting and
+      # independent of what a given runner image happens to ship with.
+      - name: Install C++ toolchain
+        run: sudo apt-get update && sudo apt-get install -y g++ make
+
+      # Fails loudly, right here, if the install step above didn't
+      # actually put g++/make on PATH — sitl/tests/conftest.py's
+      # sitl_binary fixture calls pytest.skip() (not a failure) when
+      # neither is found, a deliberate local-dev convenience so a
+      # missing toolchain doesn't produce a cryptic failure on a
+      # developer's own machine. In CI that same skip would silently
+      # turn into "every test skipped, job reports green" — exactly the
+      # always-green-regardless-of-results anti-pattern this workflow
+      # exists to avoid — so verify the toolchain is really there before
+      # pytest ever gets a chance to skip on its absence.
+      - name: Verify C++ toolchain is on PATH
+        run: g++ --version && make --version
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pytest
+        run: pip install pytest
+
+      - name: Build SITL binary
+        run: make -C sitl
+
+      - name: Run SITL regression suite
+        run: pytest sitl/tests -v
