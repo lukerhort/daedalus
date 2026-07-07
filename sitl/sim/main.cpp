@@ -52,6 +52,8 @@ struct ScenarioRow {
     bool     arm;
     float    accel_z_mps2;
     float    pressure_pa;
+    bool     baro_valid = true;  // optional column — see format comment below
+    bool     imu_valid  = true;  // optional column — see format comment below
 };
 
 // Scenario CSV format:
@@ -65,6 +67,15 @@ struct ScenarioRow {
 // sufficient for the state machine's accel-magnitude threshold checks;
 // this is scenario-test scaffolding, not a 3-axis dynamics simulator).
 // `pressure_pa` drives SimBarometer directly (temperature_c held fixed).
+//
+// Two more OPTIONAL trailing columns, baro_valid,imu_valid (0/1, default
+// 1 if the row omits them — existing 4-column scenarios, e.g. Task 4's,
+// keep working unchanged): step-held like `arm` rather than interpolated
+// like accel/pressure, since validity is a discrete flag, not a
+// continuous quantity. This is what lets Task 5's degraded-sensor test
+// script a barometer/IMU dropout, and is the same mechanism Phase 5's
+// fault-injection scenarios will eventually use (see hal.h's comment on
+// why every read() returns a `valid` flag in the first place).
 bool parseScenario(const std::string& path, std::vector<ScenarioRow>& rows_out,
                     uint32_t& total_ticks_out) {
     std::ifstream file(path);
@@ -84,7 +95,8 @@ bool parseScenario(const std::string& path, std::vector<ScenarioRow>& rows_out,
         std::fprintf(stderr, "SITL_ERROR scenario file missing header row\n");
         return false;
     }
-    // line is the "tick,arm,accel_z_mps2,pressure_pa" header — intentionally discarded.
+    // line is the "tick,arm,accel_z_mps2,pressure_pa[,baro_valid,imu_valid]"
+    // header — intentionally discarded.
 
     while (std::getline(file, line)) {
         if (line.empty()) continue;
@@ -100,6 +112,14 @@ bool parseScenario(const std::string& path, std::vector<ScenarioRow>& rows_out,
         row.accel_z_mps2 = std::stof(field);
         if (!std::getline(ss, field, ',')) continue;
         row.pressure_pa = std::stof(field);
+        // Optional: absent entirely on a 4-column row, in which case
+        // ScenarioRow's default member initializers (true) already apply.
+        if (std::getline(ss, field, ',')) {
+            row.baro_valid = (std::stoi(field) != 0);
+        }
+        if (std::getline(ss, field, ',')) {
+            row.imu_valid = (std::stoi(field) != 0);
+        }
 
         rows_out.push_back(row);
     }
@@ -143,6 +163,8 @@ int main(int argc, char** argv) {
         }
 
         bool arm = rows[seg].arm;
+        bool baro_valid = rows[seg].baro_valid;  // step-held, not interpolated
+        bool imu_valid  = rows[seg].imu_valid;   // step-held, not interpolated
         float accel_z_mps2;
         float pressure_pa;
         if (seg + 1 < rows.size()) {
@@ -166,13 +188,13 @@ int main(int argc, char** argv) {
         baro_sample.pressure_pa = pressure_pa;
         baro_sample.temperature_c = 15.0f;  // fixed; not exercised by the state machine
         baro_sample.t_us = clock.now_us();
-        baro_sample.valid = true;
+        baro_sample.valid = baro_valid;
         baro.set_sample(baro_sample);
 
         ImuSample imu_sample;
         imu_sample.accel_mps2[2] = accel_z_mps2;
         imu_sample.t_us = clock.now_us();
-        imu_sample.valid = true;
+        imu_sample.valid = imu_valid;
         imu.set_sample(imu_sample);
 
         flight.step(arm);

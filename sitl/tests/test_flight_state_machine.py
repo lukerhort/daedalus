@@ -8,7 +8,7 @@ that shouldn't trigger one.
 Thresholds under test (lib/flight/flight.cpp, anonymous namespace):
   ARMED  -> BOOST:   accel >= 24.5 m/s^2 (2.5 g) sustained >= 100 ms
   BOOST  -> COAST:   accel <  2.0  m/s^2 (~0.2 g) sustained >= 50 ms
-  COAST  -> APOGEE:  placeholder velocity < -0.5 m/s
+  COAST  -> APOGEE:  complementary-filter velocity < -0.5 m/s, sustained >= 50 ms
   APOGEE -> DESCENT: immediate (next tick), fires pyro channel 0 once
   DESCENT-> LANDED:  |altitude| < 3 m AND |velocity| < 0.5 m/s, sustained >= 2 s
 """
@@ -59,18 +59,21 @@ def _full_flight_rows():
         (55,   True,  REST_ACCEL_MPS2, PAD_PRESSURE_PA),   # hold briefly before ignition
         (56,   True,  40.0,            PAD_PRESSURE_PA),   # ignition (steep ramp over 1 tick)
         (216,  True,  40.0,            90000.0),           # boost plateau: 1.6s @ 40 m/s^2, climbing
-        (217,  True,  1.0,             89950.0),            # burnout (steep drop over 1 tick)
-        (280,  True,  1.0,             87000.0),            # coast plateau continues climbing
-        (400,  True,  1.0,             84500.0),           # near apogee (pressure minimum)
-        (450,  True,  1.0,             85500.0),           # begins descending (pressure rising)
-        (1400, True,  1.0,             101000.0),          # long descent under recovery
-        (1650, True,  1.0,             PAD_PRESSURE_PA),   # back at pad altitude
-        (2000, True,  1.0,             PAD_PRESSURE_PA),   # sits flat on the ground
+        (217,  True,  0.0,             89950.0),            # burnout (steep drop over 1 tick)
+        (280,  True,  0.0,             87000.0),            # coast plateau continues climbing
+        (400,  True,  0.0,             84500.0),           # near apogee (pressure minimum)
+        (450,  True,  0.0,             85500.0),           # begins descending (pressure rising)
+        (1400, True,  0.0,               101000.0),          # long descent under recovery
+        (1650, True,  REST_ACCEL_MPS2,   PAD_PRESSURE_PA),   # touchdown: back to resting on the ground
+        (2000, True,  REST_ACCEL_MPS2,   PAD_PRESSURE_PA),   # sits flat on the ground
     ]
 
 
 def test_full_flight_reaches_every_state_in_order(tmp_path, sitl_binary):
-    scenario = _write_scenario(tmp_path, "full_flight.csv", ticks=2200, rows=_full_flight_rows())
+    # Extra margin past the nominal touchdown tick (1650) so the filter
+    # has time to settle within the LANDED thresholds AND hold there for
+    # the full 2 s (200-tick) sustained window before the scenario ends.
+    scenario = _write_scenario(tmp_path, "full_flight.csv", ticks=2400, rows=_full_flight_rows())
     result = _run_scenario(sitl_binary, scenario)
     assert result.returncode == 0, result.stderr
 
@@ -138,7 +141,7 @@ def test_brief_low_accel_dip_during_boost_does_not_trigger_coast(tmp_path, sitl_
         (50,  True,  REST_ACCEL_MPS2, PAD_PRESSURE_PA),
         (56,  True,  40.0,            PAD_PRESSURE_PA),
         (216, True,  40.0,            95000.0),   # sustained boost, reaches BOOST state
-        (220, True,  1.0,             94900.0),   # brief dip...
+        (220, True,  0.0,             94900.0),   # brief dip...
         (222, True,  40.0,            94800.0),   # ...recovers after ~20ms (< 50ms sustain)
         (300, True,  40.0,            92000.0),
     ]
@@ -161,14 +164,14 @@ def test_noisy_near_zero_velocity_at_peak_does_not_falsely_reach_apogee(tmp_path
         (50,  True,  REST_ACCEL_MPS2, PAD_PRESSURE_PA),
         (56,  True,  40.0,            PAD_PRESSURE_PA),
         (216, True,  40.0,            90000.0),   # boost -> reaches BOOST
-        (217, True,  1.0,             89950.0),
-        (280, True,  1.0,             87000.0),   # burnout -> reaches COAST
+        (217, True,  0.0,             89950.0),
+        (280, True,  0.0,             87000.0),   # burnout -> reaches COAST
         # Tiny wobble: pressure barely ticks up then keeps falling overall —
         # too small a velocity to cross the -0.5 m/s deadband.
-        (285, True,  1.0,             86950.0),
-        (290, True,  1.0,             87000.0),
-        (295, True,  1.0,             86900.0),
-        (350, True,  1.0,             86000.0),
+        (285, True,  0.0,             86950.0),
+        (290, True,  0.0,             87000.0),
+        (295, True,  0.0,             86900.0),
+        (350, True,  0.0,             86000.0),
     ]
     scenario = _write_scenario(tmp_path, "noisy_peak.csv", ticks=450, rows=rows)
     result = _run_scenario(sitl_binary, scenario)
@@ -189,16 +192,16 @@ def test_bumpy_descent_does_not_falsely_land(tmp_path, sitl_binary):
         (50,   True,  REST_ACCEL_MPS2, PAD_PRESSURE_PA),
         (56,   True,  40.0,            PAD_PRESSURE_PA),
         (216,  True,  40.0,            90000.0),
-        (217,  True,  1.0,             89950.0),
-        (280,  True,  1.0,             87000.0),
-        (400,  True,  1.0,             84500.0),
-        (450,  True,  1.0,             85500.0),   # -> reaches APOGEE/DESCENT
-        (700,  True,  1.0,             95000.0),   # descending well
+        (217,  True,  0.0,             89950.0),
+        (280,  True,  0.0,             87000.0),
+        (400,  True,  0.0,             84500.0),
+        (450,  True,  0.0,             85500.0),   # -> reaches APOGEE/DESCENT
+        (700,  True,  0.0,             95000.0),   # descending well
         # Momentary bounce: altitude/velocity look "landed" only briefly
-        (720,  True,  1.0,             95050.0),
-        (740,  True,  1.0,             95000.0),
-        (760,  True,  1.0,             95300.0),   # resumes descending before 2s sustain elapses
-        (1200, True,  1.0,             101325.0),  # actually reaches the ground later
+        (720,  True,  0.0,             95050.0),
+        (740,  True,  0.0,             95000.0),
+        (760,  True,  0.0,             95300.0),   # resumes descending before 2s sustain elapses
+        (1200, True,  0.0,             101325.0),  # actually reaches the ground later
     ]
     scenario = _write_scenario(tmp_path, "bumpy_descent.csv", ticks=1250, rows=rows)
     result = _run_scenario(sitl_binary, scenario)

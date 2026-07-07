@@ -20,7 +20,7 @@ CXXFLAGS ?= -std=c++17 -Wall -Wextra -O2
 # that later prefers a non-relative include still resolves cleanly.
 INCLUDES := -I../lib/hal -I../lib/flight
 
-SRCS := ../lib/flight/flight.cpp sim/main.cpp
+SRCS := ../lib/flight/flight.cpp ../lib/flight/complementary_filter.cpp sim/main.cpp
 BUILD_DIR := build
 
 # MinGW/Windows g++ requires the .exe suffix to produce a runnable binary.

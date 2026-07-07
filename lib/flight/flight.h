@@ -12,6 +12,7 @@
 
 #pragma once
 #include "../hal/hal.h"
+#include "complementary_filter.h"
 
 namespace daedalus {
 
@@ -70,14 +71,12 @@ bool ShouldCoast(float accel_magnitude_mps2, uint32_t now_us, uint32_t& low_acce
 
 // COAST -> APOGEE: vertical velocity must sit below a small negative
 // deadband continuously for kApogeeSustainUs microseconds. `velocity_mps`
-// comes from a placeholder derivative-of-baro-altitude estimator until
-// Task 5's complementary filter replaces it (see
-// FlightController::step()) — a single-sample derivative at 100 Hz turns
-// out to be extremely noise-sensitive (a sub-Pascal pressure wobble
-// implies a multi-m/s instantaneous "velocity"), so — same as
-// ShouldBoost/ShouldCoast — this needs a sustained check, not a single-
-// sample sign flip, or sensor noise right at the real peak would trigger
-// it early. Same sustained-duration pattern as ShouldBoost/ShouldCoast.
+// comes from ComplementaryFilter (see FlightController::step()) — this
+// sustained check was added after scenario testing showed a raw 100 Hz
+// derivative-based estimate is noise-sensitive enough that a single-
+// sample sign flip isn't reliable; kept even after the complementary
+// filter replaced that raw derivative, since sensor noise right at the
+// true peak is still a real (if much smaller) risk.
 bool ShouldReachApogee(float velocity_mps, uint32_t now_us, uint32_t& negative_velocity_since_us);
 
 // APOGEE -> DESCENT: trigger condition ONLY. Firing the pyro channel is
@@ -100,24 +99,15 @@ public:
                      IClock& clock, ILogger& logger, IPyro& pyro);
 
     // Called at 100 Hz by the owner of the loop. Reads sensors, updates
-    // the placeholder altitude/velocity estimate, evaluates exactly one
-    // transition condition for the current state, and logs. `arm_switch_closed`
-    // is this tick's raw arm-signal reading — see ShouldArm() above for why
-    // it's a parameter instead of a HAL type.
+    // the complementary-filter altitude/velocity estimate, evaluates
+    // exactly one transition condition for the current state, and logs.
+    // `arm_switch_closed` is this tick's raw arm-signal reading — see
+    // ShouldArm() above for why it's a parameter instead of a HAL type.
     void step(bool arm_switch_closed);
 
     FlightState state() const { return state_; }
 
 private:
-    // Recomputes altitude_m_/velocity_mps_ from the latest baro sample.
-    // TEMPORARY (Task 4 placeholder): a simple backward-difference
-    // derivative of barometric altitude. Task 5 replaces this with a
-    // complementary filter that also fuses IMU accel — when that lands,
-    // only this one function's body changes; every transition condition
-    // above keeps consuming altitude_m_/velocity_mps_ exactly as it does
-    // today.
-    void updatePlaceholderEstimate(const BaroSample& baro);
-
     void logTransition(FlightState from, FlightState to);
 
     IBarometer& baro_;
@@ -129,15 +119,10 @@ private:
 
     FlightState state_ = FlightState::PAD;
 
-    // Placeholder altitude/velocity estimator state (Task 4 -> replaced
-    // by Task 5's complementary filter; see updatePlaceholderEstimate()).
-    bool  pad_pressure_captured_ = false;
-    float pad_pressure_pa_       = 0.0f;
-    bool  have_prev_altitude_    = false;
-    float prev_altitude_m_       = 0.0f;
-    uint32_t prev_altitude_t_us_ = 0;
-    float altitude_m_            = 0.0f;
-    float velocity_mps_          = 0.0f;
+    // Task 5: altitude/velocity estimate every transition condition above
+    // consumes. Replaced Task 4's placeholder derivative outright — see
+    // complementary_filter.h for the fusion design.
+    ComplementaryFilter estimator_;
 
     // Persisted "streak start" timestamps for the sustained-condition
     // transitions above (0 == not currently in a qualifying streak).

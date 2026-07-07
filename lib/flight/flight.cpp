@@ -1,10 +1,8 @@
-// flight.cpp — see flight.h. Phase 3 scope: state machine + transition
-// conditions live here now. The complementary-filter estimator (Task 5)
-// still doesn't — updatePlaceholderEstimate() is a deliberately simple
-// stand-in until then.
+// flight.cpp — see flight.h. State machine + transition conditions live
+// here; altitude/velocity estimation is complementary_filter.h/.cpp.
 
 #include "flight.h"
-#include <cmath>   // sqrt, fabs, pow — placeholder altitude/velocity + magnitude math
+#include <cmath>   // sqrt, fabs — accel magnitude math
 #include <cstdio>  // snprintf — available on both Teensy and desktop
 
 namespace daedalus {
@@ -127,42 +125,6 @@ FlightController::FlightController(IBarometer& baro, IImu& imu, IGps& gps,
                                    IClock& clock, ILogger& logger, IPyro& pyro)
     : baro_(baro), imu_(imu), gps_(gps), clock_(clock), logger_(logger), pyro_(pyro) {}
 
-void FlightController::updatePlaceholderEstimate(const BaroSample& baro) {
-    if (!baro.valid) {
-        return;  // hold the last altitude_m_/velocity_mps_ on a bad reading
-    }
-
-    if (!pad_pressure_captured_) {
-        // The first valid baro sample becomes the pad reference, so
-        // altitude_m_ reads ~0 at the pad and rises during flight without
-        // needing a separate ground-level calibration step — this also
-        // gives ShouldLand() a meaningful "back near the ground" check.
-        pad_pressure_pa_ = baro.pressure_pa;
-        pad_pressure_captured_ = true;
-    }
-
-    // Barometric (International Standard Atmosphere) formula, referenced
-    // to pad pressure rather than a fixed sea-level constant so this
-    // works at any launch-site elevation with no extra calibration input.
-    float new_altitude_m =
-        44330.0f * (1.0f - std::pow(baro.pressure_pa / pad_pressure_pa_, 1.0f / 5.255f));
-
-    if (have_prev_altitude_) {
-        uint32_t dt_us = baro.t_us - prev_altitude_t_us_;
-        if (dt_us > 0) {
-            float dt_s = static_cast<float>(dt_us) * 1.0e-6f;
-            velocity_mps_ = (new_altitude_m - prev_altitude_m_) / dt_s;
-        }
-        // dt_us == 0 (duplicate timestamp): keep the previous velocity_mps_
-        // rather than dividing by zero.
-    }
-
-    altitude_m_ = new_altitude_m;
-    prev_altitude_m_ = new_altitude_m;
-    prev_altitude_t_us_ = baro.t_us;
-    have_prev_altitude_ = true;
-}
-
 void FlightController::logTransition(FlightState from, FlightState to) {
     char line[96];
     snprintf(line, sizeof(line), "%lu,TRANSITION,%s,%s",
@@ -180,12 +142,14 @@ void FlightController::step(bool arm_switch_closed) {
     GpsSample gps{};
     gps_.read(gps);
 
-    updatePlaceholderEstimate(baro);
+    uint32_t now_us = clock_.now_us();
+    estimator_.update(baro, imu, now_us);
+    float altitude_m = estimator_.altitude_m();
+    float velocity_mps = estimator_.velocity_mps();
 
     float accel_magnitude_mps2 = std::sqrt(imu.accel_mps2[0] * imu.accel_mps2[0] +
                                             imu.accel_mps2[1] * imu.accel_mps2[1] +
                                             imu.accel_mps2[2] * imu.accel_mps2[2]);
-    uint32_t now_us = clock_.now_us();
 
     FlightState next_state = state_;
     switch (state_) {
@@ -208,7 +172,7 @@ void FlightController::step(bool arm_switch_closed) {
             break;
 
         case FlightState::COAST:
-            if (ShouldReachApogee(velocity_mps_, now_us, negative_velocity_since_us_)) {
+            if (ShouldReachApogee(velocity_mps, now_us, negative_velocity_since_us_)) {
                 next_state = FlightState::APOGEE;
             }
             break;
@@ -228,7 +192,7 @@ void FlightController::step(bool arm_switch_closed) {
             break;
 
         case FlightState::DESCENT:
-            if (ShouldLand(altitude_m_, velocity_mps_, now_us, near_zero_since_us_)) {
+            if (ShouldLand(altitude_m, velocity_mps, now_us, near_zero_since_us_)) {
                 next_state = FlightState::LANDED;
             }
             break;
@@ -252,8 +216,8 @@ void FlightController::step(bool arm_switch_closed) {
              static_cast<double>(imu.accel_mps2[1]),
              static_cast<double>(imu.accel_mps2[2]),
              gps.fix ? gps.num_sats : 0,
-             static_cast<double>(altitude_m_),
-             static_cast<double>(velocity_mps_));
+             static_cast<double>(altitude_m),
+             static_cast<double>(velocity_mps));
     logger_.write_line(line);
 }
 
