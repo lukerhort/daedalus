@@ -41,7 +41,34 @@ differently.
 
 ---
 
-## Task 3 (GPS) — wiring is unverified — most important open question
+## Task 3 (GPS) — RESOLVED: rewritten for UART, per the IO Allocation spreadsheet
+
+Update 2026-07-19: the original I2C/DDC assumption below was wrong. The
+project's IO Allocation spreadsheet settles the real wiring — UART on
+Serial2 (Teensy pin 7 = RX2, pin 8 = TX2) — and `NeoM9nDriver` has been
+fully rewritten around `HardwareSerial`/NMEA 0183 (GGA sentences)
+instead of `Wire`/UBX. Same file, same class name, same `IGps`
+interface; the transport and parser are both new. See the driver's
+header comment for the full rationale.
+
+**Two things still need a real bench check, not a guess**:
+- **Baud rate**: driver defaults to 9600 (NEO-M9N's common factory
+  default). If `neo_m9n_bench.cpp` shows `sentences_seen` climbing but
+  `checksum_failures` climbing right along with it, the module is very
+  likely actually at a different rate — 38400 is the other common
+  u-blox default — try passing that to the constructor.
+- **TX/RX orientation**: confirm the crossover (module TX → Teensy pin
+  7, module RX → Teensy pin 8) is actually wired that way on the bench;
+  swapped TX/RX is the single most common mistake here and produces the
+  same symptom as a dead port (`sentences_seen` stuck at 0).
+
+`neo_m9n_bench.cpp` prints both `sentences_seen` and `checksum_failures`
+alongside fix/position specifically so these two failure modes (dead
+port vs. wrong baud) don't both just look like "no fix" — see its header
+comment for how to read the four counters together.
+
+<details>
+<summary>Original (now resolved) entry, kept for context</summary>
 
 `NeoM9nDriver` assumes the NEO-M9N is wired **I2C/DDC at address 0x42**,
 matching the rest of this project's sensor bus. Grepped the whole repo
@@ -56,6 +83,8 @@ from "no sky view." Before trusting this on hardware: run
 ACK/NAK) to confirm the module answers on the I2C bus at 0x42. If it
 doesn't, it's UART-wired and this driver needs a rewrite around
 `HardwareSerial` instead of `Wire`.
+
+</details>
 
 ## Task 2 (IMU) — I2C address unverified
 
